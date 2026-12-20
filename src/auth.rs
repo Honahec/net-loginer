@@ -9,7 +9,6 @@ use thiserror::Error;
 use ureq::{Agent, ResponseExt};
 use url::Url;
 
-#[cfg(feature = "native-tls")]
 use ureq::tls::{TlsConfig, TlsProvider};
 
 use crate::classifier::Classifier;
