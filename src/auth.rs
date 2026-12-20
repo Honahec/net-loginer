@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Result};
 use get_if_addrs::{get_if_addrs, IfAddr};
 use std::collections::HashMap;
+use std::env;
 use std::error::Error;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
@@ -41,6 +42,8 @@ pub struct Authenticator {
     user_id: String,
     password: String,
     ip_addresses: Vec<Ipv4Addr>,
+    use_explicit_uaddress: bool,
+    ac_ip: String,
     classifier: Classifier,
     client: Agent,
 }
@@ -60,12 +63,19 @@ impl Authenticator {
             .build()
             .into();
 
-        let ip_addresses = Self::get_ip_addresses()?;
+        let (ip_addresses, use_explicit_uaddress) = Self::get_ip_addresses()?;
+        let ac_ip = env::var("AC_IP")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "0".to_string());
 
         Ok(Self {
             user_id,
             password,
             ip_addresses,
+            use_explicit_uaddress,
+            ac_ip,
             classifier,
             client,
         })
@@ -133,7 +143,26 @@ impl Authenticator {
         ))
     }
 
-    fn get_ip_addresses() -> Result<Vec<Ipv4Addr>> {
+    fn parse_uaddress_env(raw: &str) -> Result<Vec<Ipv4Addr>> {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                Ipv4Addr::from_str(s)
+                    .map_err(|e| anyhow!("Invalid IPv4 address '{}' in UADDRESS: {}", s, e))
+            })
+            .collect()
+    }
+
+    fn get_ip_addresses() -> Result<(Vec<Ipv4Addr>, bool)> {
+        if let Ok(raw) = env::var("UADDRESS") {
+            let ip_addresses = Self::parse_uaddress_env(&raw)?;
+            if !ip_addresses.is_empty() {
+                log::info!("Using UADDRESS IP addresses: {:?}", ip_addresses);
+                return Ok((ip_addresses, true));
+            }
+        }
+
         let ip_addresses = get_if_addrs()?
             .into_iter()
             .filter_map(|if_addr| match if_addr.addr {
@@ -144,7 +173,7 @@ impl Authenticator {
 
         log::info!("IP addresses: {:?}", ip_addresses);
 
-        Ok(ip_addresses)
+        Ok((ip_addresses, false))
     }
 
     fn get_verify_code(&self, ip_address: Ipv4Addr) -> Result<String> {
@@ -166,14 +195,10 @@ impl Authenticator {
         Ok(verify_code)
     }
 
-    fn get_page_params(&self, ip_address: Ipv4Addr) -> Result<(String, String)> {
-        if let Ok((push_page_id, ssid)) = self.get_page_params_from_probe() {
-            return Ok((push_page_id, ssid));
-        }
-
+    fn get_page_params_direct(&self, ip_address: Ipv4Addr) -> Result<(String, String)> {
         let verify_url = format!(
-            "{}/portal?uaddress={}&ac-ip=0",
-            NET_AUTH_BASEURL, ip_address
+            "{}/portal?uaddress={}&ac-ip={}",
+            NET_AUTH_BASEURL, ip_address, self.ac_ip
         );
 
         let response = self.client.get(&verify_url).call()?;
@@ -184,6 +209,21 @@ impl Authenticator {
         log::info!("Get ssid: {:?}", ssid);
 
         Ok((push_page_id, ssid))
+    }
+
+    fn get_page_params(&self, ip_address: Ipv4Addr) -> Result<(String, String)> {
+        if self.use_explicit_uaddress {
+            if let Ok(params) = self.get_page_params_direct(ip_address) {
+                return Ok(params);
+            }
+            return self.get_page_params_from_probe();
+        }
+
+        if let Ok((push_page_id, ssid)) = self.get_page_params_from_probe() {
+            return Ok((push_page_id, ssid));
+        }
+
+        self.get_page_params_direct(ip_address)
     }
 
     fn parse_auth_result(&self, json_value: &serde_json::Value) -> Result<AuthResult> {
@@ -287,5 +327,27 @@ impl Authenticator {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_uaddress_single_and_multiple() {
+        assert_eq!(
+            Authenticator::parse_uaddress_env("10.19.74.193").unwrap(),
+            vec![Ipv4Addr::new(10, 19, 74, 193)]
+        );
+        assert_eq!(
+            Authenticator::parse_uaddress_env(" 10.19.74.193 , 10.19.73.169 , ").unwrap(),
+            vec![
+                Ipv4Addr::new(10, 19, 74, 193),
+                Ipv4Addr::new(10, 19, 73, 169)
+            ]
+        );
+        assert!(Authenticator::parse_uaddress_env("   ").unwrap().is_empty());
+        assert!(Authenticator::parse_uaddress_env("not-an-ip").is_err());
     }
 }

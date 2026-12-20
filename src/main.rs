@@ -18,7 +18,7 @@ fn main() -> Result<()> {
     let password = env::var("EGATE_PASSWORD").expect("EGATE_PASSWORD is not set!");
 
     log::info!("User ID: {}", user_id);
-    log::info!("Password: {}", password);
+    log::info!("Password: ***");
 
     let model = include_bytes!("../model/shtu_captcha.onnx");
     let charset = serde_json::from_slice(include_bytes!("../model/charset.json"))?;
